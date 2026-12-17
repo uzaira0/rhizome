@@ -21,14 +21,10 @@
 
 package com.geekbeast.tasks
 
-import com.geekbeast.util.ExponentialBackoff
-import com.geekbeast.util.attempt
+import com.geekbeast.rhizome.startup.Requirement
 import com.google.common.base.Stopwatch
 import com.hazelcast.core.HazelcastInstance
-import com.hazelcast.scheduledexecutor.DuplicateTaskException
 import com.hazelcast.scheduledexecutor.IScheduledFuture
-import com.hazelcast.scheduledexecutor.ScheduledTaskHandler
-import com.geekbeast.rhizome.startup.Requirement
 import org.slf4j.LoggerFactory
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -57,6 +53,29 @@ class TaskService(
     private val executor = hazelcast.getScheduledExecutorService(HAZELCAST_SCHEDULED_TASKS_EXECUTOR_NAME)
     private val submitted = hazelcast.getMap<String, String>(SUBMITTED_TASKS)
 
+    // Concurrent getOrPut can schedule twice before either member publishes the handler.
+    private fun <T> withRegistrationLock(name: String, register: () -> T): T {
+        submitted.lock(name)
+        try {
+            return register()
+        } finally {
+            submitted.unlock(name)
+        }
+    }
+
+    private fun clusterInitializer(initializer: HazelcastInitializationTask<*>): IScheduledFuture<Unit> =
+        withRegistrationLock(initializer.name) {
+            // A retained result can outlive its map entry, and disposal can leave a stale entry.
+            val existing = executor.getAllScheduledFutures<Unit>().values.flatten().singleOrNull {
+                it.handler.isAssignedToPartition && it.handler.taskName == initializer.name
+            }
+            val task = existing ?: executor.schedule<Unit>(
+                initializer, initializer.getInitialDelay(), initializer.getTimeUnit()
+            )
+            submitted[initializer.name] = task.handler.toUrn()
+            task
+        }
+
     init {
         dependencies = dependenciesMap
         startupLatch.countDown()
@@ -69,36 +88,17 @@ class TaskService(
                     val sw = Stopwatch.createStarted()
 
                     if (initializer.isRunOnceAcrossCluster()) {
-                        val urn = try {
-                            val task = executor.schedule<Unit>(
-                                    initializer,
-                                    initializer.getInitialDelay(),
-                                    initializer.getTimeUnit()
-                            )
-                            val maybeUrn = task.handler.toUrn()
-                            submitted[initializer.name] = maybeUrn
-                            maybeUrn
-                        } catch (ex: DuplicateTaskException) {
-                            logger.info("Duplicate task registration detected.", ex)
-                            attempt(ExponentialBackoff(10),5) {
-                                submitted.getValue(initializer.name)
-                            }
-                        }
-                        //By always retrieving the task we can ensure that we wait for initialization tasks kicked
-                        //off by different nodes at startup
-                        val f: IScheduledFuture<*> = executor.getScheduledFuture<Any>(ScheduledTaskHandler.of(urn))
+                        val task = clusterInitializer(initializer)
 
                         logger.info(
-                                "Waiting on initializer {} with initialDelay {} and period {} in time unit (urn = {})",
+                                "Waiting on initializer {} with initial delay {} {} (urn = {})",
                                 initializer.name,
                                 initializer.getInitialDelay(),
                                 initializer.getTimeUnit(),
-                                urn
+                                task.handler.toUrn()
                         )
 
-                        f.get()
-
-
+                        task.get()
                     } else {
                         logger.info(
                                 "Waiting on initializer {} with initialDelay {} and period {} in time unit (not hazelcast scheduled)",
@@ -137,21 +137,21 @@ class TaskService(
     @Suppress("TooGenericExceptionCaught")
     private fun scheduleTask(task: HazelcastFixedRateTask<*>) {
         try {
-            val urn = submitted.getOrPut(task.name) {
-                executor.scheduleAtFixedRate<Unit>(
-                        task,
-                        task.getInitialDelay(),
-                        task.getPeriod(),
-                        task.getTimeUnit()
-                ).handler.toUrn()
+            val name = task.name
+            val urn = withRegistrationLock(name) {
+                submitted.getOrPut(name) {
+                    executor.scheduleAtFixedRate<Unit>(
+                        task, task.getInitialDelay(), task.getPeriod(), task.getTimeUnit()
+                    ).handler.toUrn()
+                }
             }
             logger.info(
-                    "Task {} is scheduled with initialDelay {} and period {} in time unit {} (urn = {})",
-                    task.name,
-                    task.getInitialDelay(),
-                    task.getPeriod(),
-                    task.getTimeUnit(),
-                    urn
+                "Task {} is scheduled with initialDelay {} and period {} in time unit {} (urn = {})",
+                name,
+                task.getInitialDelay(),
+                task.getPeriod(),
+                task.getTimeUnit(),
+                urn
             )
         } catch (ex: Exception) {
             logger.error("Unable to schedule task ${task.name}.", ex)
